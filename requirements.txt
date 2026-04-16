@@ -1,0 +1,7 @@
+torch>=2.0
+transformers>=4.40,<5.0
+numpy
+synthid-text
+bert-score
+scikit-learn
+immutabledict
