@@ -1,114 +1,94 @@
 # watermark-edfl-toolkit
 
-Three scripts for information-theoretic analysis of logits-based text
-watermarks (SynthID, KGW-family, etc.). Independent of each other; each reads
-and writes JSONL.
+Information-theoretic analysis of logits-based text watermarks (SynthID, KGW-family).
+Three independent scripts, JSONL in and out.
 
 ## Install
 
-    pip install -r requirements.txt
+```
+pip install -r requirements.txt
+pip install jax==0.4.35 jaxlib==0.4.35 flax==0.10.2 accelerate
+```
 
-CUDA required for reasonable throughput.
+The second line is not optional. `synthid-text` resolves jax to 0.2.22, whose jaxlib has
+no `pocketfft`, and `transformers` imports jax whenever flax is present — so the stock
+install dies in `tokenizer.decode`. `accelerate` is needed by `device_map=` and is
+missing from `requirements.txt`.
+
+CUDA is optional. Backbones are `google/gemma-2b` (gated) and `gpt2` (ungated); gpt2 on
+CPU does 8x96 tokens in 46 s.
 
 ## Scripts
 
-### `pregeneration_certificate.py`
-Runs at generation time. Hooks `SynthIDLogitsProcessor.watermarked_call`,
-records per-token `KL(P_w || P)` and model entropy `H_P`. Emits one JSONL
-record per generation with `B_gen = sum_t KL(P_w,t || P_t)`, per-token
-arrays, and committed-token counts.
+**`pregeneration_certificate.py`** — hooks `SynthIDLogitsProcessor.watermarked_call`,
+records per-token `KL(P_w||P)` and entropy `H_P` over the top-k support. One record per
+prompt: `B_gen_nats`, per-token arrays, and counts of tokens under `--committed-threshold`.
 
-    python pregeneration_certificate.py \
-        --backbone google/gemma-2b \
-        --prompts-jsonl prompts.jsonl \
-        --out-jsonl certs.jsonl \
-        --n 40 --max-new-tokens 256
+```
+python pregeneration_certificate.py --backbone gpt2 \
+    --prompts-jsonl prompts.jsonl --out-jsonl certs.jsonl --n 40 --max-new-tokens 256
+```
 
-### `correlate_bgen_dwm.py`
-Fits the detector response curve `d_wm` as a function of `B_gen`. Trains the
-SynthID Bayesian detector on a reference corpus, scores a set of generations
-at mixed lengths, writes per-record `(B_gen, q_pi, d_wm)` and reports
-Pearson(B_gen, d_wm). Does not assume linearity; fit a sigmoid or
-non-parametric curve downstream.
+Only `--temperature 1.0` is trustworthy: `watermarked_call` returns base scores already
+divided by temperature and watermarked scores already in log-prob space, and the capture
+hook divides both again — tempering the first twice, raising the second to a spurious
+`1/T` power.
 
-    python correlate_bgen_dwm.py \
-        --backbone google/gemma-2b \
-        --corpus-wm-glob 'corpus/wm_shard_*.jsonl' \
-        --corpus-uwm-glob 'corpus/uwm_shard_*.jsonl' \
-        --pregen-jsonl certs.jsonl
+**`correlate_bgen_dwm.py`** — trains the SynthID Bayesian detector on paired corpora,
+scores the pregeneration records, prints per-record `(B_gen, q_pi, d_wm, eta)` and
+`Pearson(B_gen, d_wm)`. The curve saturates; fit it, don't assume a constant ratio.
 
-### `certify_watermark.py`
-Post-attack empirical margin. Takes attack records
-`{src, para, q_pi}`, applies a semantic-equivalence filter (BERTScore F1 and
-bidirectional NLI entailment across two MNLI models), reports
+```
+python correlate_bgen_dwm.py --backbone gpt2 --pregen-jsonl certs.jsonl \
+    --corpus-wm-glob 'corpus/wm_*.jsonl' --corpus-uwm-glob 'corpus/uwm_*.jsonl'
+```
 
-    M(tau, p, q_bar) = B2T(p, q_bar) - max{ d_wm(para) : para passes filter tau }
+Corpus records need `token_ids` and `text`. Truncation is 100 (wm) / 50 (uwm) and
+`detector_bayesian` masks out anything shorter, so generate above those lengths.
 
-for each filter and operating point.
+**`certify_watermark.py`** — post-attack margin over paraphrases, filtered for semantic
+equivalence by rescaled BERTScore F1 or bidirectional entailment under two MNLI models.
+Input is `{"src":…, "para":…, "q_pi": <detector posterior on para>}` per line.
 
-    python certify_watermark.py attacks.jsonl --out cert.json
-
-Input line format:
-
-    {"src": "...", "para": "...", "q_pi": 0.003}
+```
+python certify_watermark.py attacks.jsonl --out cert.json
+```
 
 ## Quantities
 
-- `B_gen(T) = sum_t KL(P_w,t || P_t)` — watermark information invested per
-  generation, in nats. Computed from the watermark logits processor at
-  generation time.
-- `d_wm(T) = KL(Ber(q_pi) || Ber(p_baseline))` — information the detector
-  recovers. `p_baseline` is the detector's mean score on unwatermarked text.
-- `B2T(p, q_bar) = KL(Ber(p) || Ber(q_bar))` — budget-to-target, the KL to
-  distinguish `p` from base rate `q_bar` at the claimed reliability.
-- `d_wm` is a monotone, saturating (sigmoidal) function of `B_gen`, not
-  linear. Fit the curve per scheme; do not assume a constant ratio.
+| | | |
+|---|---|---|
+| `B_gen(T)` | `sum_t KL(P_w,t \|\| P_t)` | watermark information invested, nats |
+| `B2T(p, q_bar)` | `KL(Ber(p) \|\| Ber(q_bar))` | evidence needed to separate `p` from base rate, nats |
+| `d_wm(T)` | defined twice, inconsistently — see below | nats |
 
-## Detector path
+`B_gen` is per-realisation. SynthID's non-distortion claim holds in expectation over
+keys, not per draw: on gpt2 at the depth-30 default, `KL/token` averages 1.77 against
+`H_P` 2.24, exceeding `H_P` on 25% of tokens.
 
-Two paths produce `d_wm`:
+## Known defect: two definitions of `d_wm`
 
-1. Trained Bayesian detector (`synthid_text.detector_bayesian`). Needs paired
-   watermarked and unwatermarked corpora. `p_baseline` is a learned scalar,
-   tunable with corpus size.
-2. Unsupervised mean-g-scorer (`synthid_text.detector_mean`), the production
-   SynthID path. `p_baseline` is set by the chosen Type-I FPR, not trained.
+`correlate_bgen_dwm.py:169` uses `kl_bernoulli(q_pi, p_baseline)`;
+`certify_watermark.py:110` uses `kl_bernoulli(1.0, q_pi)`, i.e. `-log q_pi`. These are
+monotone in opposite directions, so they rank attacks in opposite order:
 
-This toolkit calibrates against the Bayesian path. The sigmoidal
-`d_wm(B_gen)` and `B_gen` measurements transfer to the mean-g-scorer path;
-`p_baseline` does not. Recalibrate ceiling against the FPR threshold if
-using the production detector.
+| `q_pi` | outcome | `certify_watermark` | `correlate_bgen_dwm` (`p_baseline=0.3`) |
+|---|---|---|---|
+| 0.99 | watermark survives | 0.010 | 1.139 |
+| 0.02 | attack succeeds | **3.912** | 0.276 |
 
-## Ship decision
+So `max{d_wm}` in the certificate selects the *most successful* attack, on a scale
+unrelated to the `d_wm(B_gen)` curve fitted by `correlate_bgen_dwm.py`. Don't compare
+the two. And `ship = B2T > max_d_wm` (`certify_watermark.py:121`) then gets *easier* as
+`q_bar` tightens — at `p=0.95` the records above give NO-GO at `q_bar=0.5` and SHIP at
+`q_bar=0.001`. Treat `certify_watermark.py` output as uncalibrated until reconciled.
 
-A generation `T` is shippable at deployment operating point `(p, q_bar)` iff
+## Limits
 
-1. `B2T(p, q_bar) <= -log(p_baseline)`. Structural. If false the detector
-   cannot produce enough evidence regardless of watermark strength. Fix by
-   lowering `p_baseline` (more uwm training data for the Bayesian path, or
-   tighter FPR for the mean-scorer path).
-2. `d_wm(B_gen(T)) >= B2T(p, q_bar)`. Per-generation. Requires the fitted
-   `d_wm(B_gen)` curve from step 2.
-
-## Certificate semantics
-
-`M > 0` on the `certify_watermark.py` output means: no paraphrase in the
-tested attack set defeats the detector at that operating point under the
-chosen semantic filter. It does not mean no such paraphrase exists. A
-skilled adversarial paraphraser constrained on BERTScore or NLI can produce
-higher `max d_wm` than this toolkit's typical attack sets.
-
-`M <= 0` is a falsification: an attack already exists in the data.
-
-## Known limitations
-
-- Calibration is empirical over the attack distribution you supply. The
-  certificate is strong on failure and conditional on pass.
-- BERTScore is a cosine proxy and varies with the embedding model. Prefer
-  bidirectional NLI (`--filter nli`) for model-invariant semantic filtering.
-- The sigmoid fit for `d_wm(B_gen)` needs samples spread across the
-  sub-saturated range. Long generations saturate `q_pi` to 1.0 and carry no
-  calibration information beyond the ceiling.
-- Short generations where `q_pi` is high variance may require a Bernoulli
-  uncertainty model (Clopper-Pearson) rather than a point estimate of
-  `d_wm`.
+- The certificate is empirical over the attack set supplied. `M <= 0` falsifies; `M > 0`
+  bounds nothing outside that set.
+- BERTScore is a cosine proxy that moves with the embedding model. Prefer `--filter nli`.
+- Long generations saturate `q_pi` and carry no calibration signal above the ceiling.
+- Short generations need an interval on `q_pi` (Clopper-Pearson), not a point estimate.
+- `d_wm` transfers to the production mean-g-scorer path; `p_baseline` does not, and must
+  be recalibrated against the chosen FPR threshold.
